@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Showroom digital</title>
+<style>
+*{box-sizing:border-box;margin:0}
+html,body{height:100%;overflow:hidden;color:#fff;font:13px/1.4 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+#stage{position:fixed;inset:0}
+#stage canvas{display:block;width:100%;height:100%;cursor:grab}
+.glass{background:rgba(0,0,0,.5);border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px)}
+/* Identificação discreta no canto de baixo: o que importa (cliente e nº) já está na placa de inox, no topo. */
+.ident{position:fixed;left:14px;bottom:9px;max-width:42%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;color:rgba(255,255,255,.5);pointer-events:none}
+.ident .name{font-weight:600;color:rgba(255,255,255,.72)}.ident .sub::before{content:" · "}
+/* Vistas só em texto (sem caixa nem contorno): a ativa em branco, as outras apagadas. */
+.views{position:fixed;right:12px;top:12px;display:flex;flex-wrap:wrap;justify-content:flex-end;gap:2px;max-width:calc(100% - 24px)}
+.views button,.bar button{background:transparent;color:rgba(255,255,255,.8);border:0;border-radius:999px;padding:6px 11px;font:600 12px system-ui,sans-serif;cursor:pointer}
+.views button{color:rgba(255,255,255,.5);padding:6px 9px;text-shadow:0 1px 3px rgba(0,0,0,.6)}
+.views button:hover{color:rgba(255,255,255,.85)}
+.views button.on,.views button[aria-pressed=true]{color:#fff}
+/* Barra de explosão só com texto e a régua, sem caixa nem contorno (mesmo conceito das vistas). */
+.bar{position:fixed;left:50%;bottom:34px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;width:min(34rem,calc(100% - 24px));text-shadow:0 1px 3px rgba(0,0,0,.6)}
+.bar button{padding:6px 2px;color:#fff}
+.bar button:hover{color:rgba(255,255,255,.75)}
+#scrub{flex:1;min-width:0;accent-color:#4f8cff}
+#label{width:7.5rem;text-align:right;font-size:11px;color:rgba(255,255,255,.7)}
+.foot{position:fixed;right:14px;bottom:9px;max-width:42%;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10.5px;color:rgba(255,255,255,.4)}
+.plate{position:fixed;left:12px;top:12px;width:220px;padding:6px;border-radius:10px;cursor:zoom-in;transition:width .25s}
+.plate.big{width:min(560px,calc(100% - 24px));cursor:zoom-out}
+#error{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:16px 20px;border-radius:14px;max-width:26rem;text-align:center}
+@media (max-width:640px){.plate{width:150px}.ident{max-width:calc(100% - 28px);bottom:8px}.views{top:auto;bottom:84px;left:12px;right:12px;justify-content:center}.foot{display:none}}
+
+#loading{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);color:rgba(255,255,255,.7)}
+[hidden]{display:none!important}
+</style>
+<script type="importmap">{"imports":{"three":"./vendor/three.module.min.js"}}</script>
+</head>
+<body style="background:#08090c">
+<div id="stage" role="img" aria-label="Máquina em 3D. Arraste para girar, role para aproximar."></div>
+<p id="loading">Carregando a máquina…</p>
+<p class="ident" hidden><span class="name" id="name"></span><span class="sub" id="sub" hidden></span></p>
+<img id="plate" class="glass plate" alt="Placa de identificação" title="Clique para ampliar" hidden>
+<nav class="views" aria-label="Vistas" hidden>
+  <button data-view="iso" class="on">Isométrica</button><button data-view="frente">Frente</button><button data-view="direita">Direita</button><button data-view="esquerda">Esquerda</button><button data-view="traseira">Traseira</button><button data-view="superior">Superior</button><button id="spin" aria-pressed="false" title="Girar a máquina devagar">⟲ Girar</button>
+</nav>
+<div class="bar" hidden>
+  <button id="play">▶ Explodir</button>
+  <input id="scrub" type="range" min="0" max="1000" value="0" aria-label="Explosão da máquina">
+  <span id="label">Montada</span>
+</div>
+<p class="foot" id="foot" hidden></p>
+<div id="error" class="glass" hidden></div>
+<script type="module">
+const DATA = "https://raw.githubusercontent.com/e3souza/showroom/dados/m/";
+const fail = (msg) => { document.getElementById("loading").hidden = true; const e = document.getElementById("error"); e.textContent = msg; e.hidden = false; };
+// Colou outro link na mesma aba: só o #id muda e o navegador não recarrega; recarrega aqui.
+addEventListener("hashchange", () => location.reload());
+const [id, key] = decodeURIComponent(location.hash.slice(1)).split(".");
+const bytes = (b64u) => Uint8Array.from(atob(b64u.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (b64u.length % 4)) % 4)), (c) => c.charCodeAt(0));
+if (!/^[A-Za-z0-9_-]{16,64}$/.test(id || "") || !/^[A-Za-z0-9_-]{43}$/.test(key || "")) fail("Link incompleto. Peça para enviarem o link de novo.");
+else {
+  try {
+    if (!globalThis.crypto?.subtle || typeof DecompressionStream === "undefined") throw new Error("WebGL");
+    const r = await fetch(DATA + id + ".enc", { cache: "no-store" });
+    if (!r.ok) throw new Error(r.status === 404 ? "gone" : "net");
+    const buf = new Uint8Array(await r.arrayBuffer());
+    let text;
+    try {
+      const k = await crypto.subtle.importKey("raw", bytes(key), "AES-GCM", false, ["decrypt"]);
+      const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, k, buf.slice(12));
+      text = await new Response(new Blob([plain]).stream().pipeThrough(new DecompressionStream("gzip"))).text();
+    } catch { throw new Error("key"); }
+    const p = JSON.parse(text);
+    if (p.expiresAt && Date.now() > Date.parse(p.expiresAt)) throw new Error("expired");
+    document.title = p.title + " · Showroom digital";
+    document.getElementById("name").textContent = p.title;
+    if (p.subtitle) { const s = document.getElementById("sub"); s.textContent = p.subtitle; s.hidden = false; }
+    const when = new Date(p.generatedAt).toLocaleDateString("pt-BR");
+    const foot = document.getElementById("foot");
+    foot.textContent = "Somente visualização · gerado em " + when + " pelo ProjectSolid3D" + (p.expiresAt ? " · válido até " + new Date(p.expiresAt).toLocaleDateString("pt-BR") : "") + " · arraste para girar, role para aproximar";
+    document.body.style.background = p.scene.background;
+    for (const el of document.querySelectorAll(".ident, nav, .bar, #foot")) el.hidden = false;
+    document.getElementById("loading").hidden = true;
+    globalThis.__PS_SCENE__ = p.scene;
+    await import("./viewer.js");
+  } catch (e) {
+    const m = String(e && e.message || e);
+    fail(m === "gone" ? "Este link foi cancelado ou não existe mais." : m === "key" ? "Link incompleto ou alterado. Peça para enviarem o link de novo." : m === "expired" ? "Este link expirou. Peça um novo a quem enviou." : m.includes("WebGL") ? "Este navegador não consegue mostrar 3D. Use um Chrome, Edge, Firefox ou Safari atualizado." : "Não foi possível carregar a máquina. Confira a internet e tente de novo.");
+  }
+}
+</script>
+</body>
+</html>
