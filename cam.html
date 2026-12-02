@@ -17,7 +17,8 @@ h1 small{display:block;font-size:13px;font-weight:400;color:#9aa6b6}
 #estado{margin:0;padding:12px 14px;border-radius:12px;background:#151a23;font-weight:600}
 #estado.ok{background:#0f3b22;color:#b9f5cf}
 #estado.erro{background:#3b1616;color:#ffc9c9}
-video{width:100%;flex:1;min-height:200px;max-height:60vh;object-fit:contain;background:#000;border-radius:12px}
+video{width:100%;flex:1;min-height:200px;max-height:60vh;object-fit:contain;background:#000;border-radius:12px;touch-action:manipulation}
+#ajuste{margin:0;color:#9aa6b6;font-size:13px;min-height:1em}
 .botoes{display:flex;gap:10px;flex-wrap:wrap}
 button{flex:1;min-height:48px;border:0;border-radius:12px;background:#22406e;color:#fff;font:600 16px system-ui,sans-serif}
 button.sec{background:#1c2230}
@@ -30,14 +31,58 @@ p.dica{margin:0;color:#9aa6b6;font-size:14px}
   <h1>ProjectSolid3D · Câmera do celular<small>Este celular vira a câmera do Showroom 3D Cam</small></h1>
   <p id="estado" role="status">Preparando…</p>
   <video id="previa" playsinline muted autoplay></video>
+  <p id="ajuste" aria-live="polite"></p>
   <div class="botoes">
     <button id="comecar" hidden>Ligar a câmera</button>
     <button id="trocar" class="sec" hidden>Trocar câmera</button>
     <button id="encerrar" class="sec" hidden>Encerrar</button>
   </div>
-  <p class="dica">Celular e computador no mesmo Wi-Fi. Deixe esta página aberta e a tela ligada. Para medir, prenda o celular num suporte e trave o foco.</p>
+  <p class="dica">Celular e computador no mesmo Wi-Fi. Deixe esta página aberta e a tela ligada. Toque na imagem para focar naquele ponto. O app ajusta foco, brilho e zoom sozinho quando este celular deixa.</p>
 </main>
 <script>
+
+function faixaDe(c) { return c && typeof c.min === "number" && typeof c.max === "number" && c.max > c.min ? { min: c.min, max: c.max, step: c.step || (c.max - c.min) / 20 } : null; }
+function lerCapacidades(t) {
+  var c = (t && t.getCapabilities) ? t.getCapabilities() : {};
+  var s = (t && t.getSettings) ? t.getSettings() : {};
+  var sup = (typeof navigator !== "undefined" && navigator.mediaDevices && navigator.mediaDevices.getSupportedConstraints) ? navigator.mediaDevices.getSupportedConstraints() : {};
+  return {
+    zoom: faixaDe(c.zoom), exposicao: faixaDe(c.exposureCompensation),
+    focos: Array.isArray(c.focusMode) ? c.focusMode.slice() : [],
+    pontoDeFoco: !!sup.pointsOfInterest, lanterna: !!c.torch,
+    atual: { zoom: s.zoom, exposicao: s.exposureCompensation, foco: s.focusMode, lanterna: s.torch }
+  };
+}
+async function aplicarComando(t, cmd) {
+  var c = t.getCapabilities ? t.getCapabilities() : {};
+  var lim = function (v, f) { return Math.min(f.max, Math.max(f.min, v)); };
+  var adv = {};
+  var z = faixaDe(c.zoom), e = faixaDe(c.exposureCompensation), modos = Array.isArray(c.focusMode) ? c.focusMode : [];
+  if (typeof cmd.zoom === "number" && z) adv.zoom = lim(cmd.zoom, z);
+  if (typeof cmd.exposicao === "number" && e) {
+    adv.exposureCompensation = lim(cmd.exposicao, e);
+    if (Array.isArray(c.exposureMode) && c.exposureMode.indexOf("continuous") >= 0) adv.exposureMode = "continuous";
+  }
+  if (typeof cmd.lanterna === "boolean" && c.torch) adv.torch = cmd.lanterna;
+  var sup = (typeof navigator !== "undefined" && navigator.mediaDevices && navigator.mediaDevices.getSupportedConstraints) ? navigator.mediaDevices.getSupportedConstraints() : {};
+  var ponto = cmd.ponto && sup.pointsOfInterest ? [{ x: Math.min(1, Math.max(0, cmd.ponto.x)), y: Math.min(1, Math.max(0, cmd.ponto.y)) }] : null;
+  if (cmd.foco === "continuo" && modos.indexOf("continuous") >= 0) adv.focusMode = "continuous";
+  if (cmd.foco === "focar" && modos.length) {
+    // Focar no ponto e travar: contínuo por um instante (a lente procura) e depois "single-shot" (foca e para).
+    var primeiro = {};
+    if (modos.indexOf("continuous") >= 0) primeiro.focusMode = "continuous";
+    if (ponto) primeiro.pointsOfInterest = ponto;
+    if (Object.keys(primeiro).length) { try { await t.applyConstraints({ advanced: [primeiro] }); } catch (x) {} }
+    if (modos.indexOf("single-shot") >= 0) {
+      await new Promise(function (ok) { setTimeout(ok, cmd.esperaMs == null ? 900 : cmd.esperaMs); });
+      adv.focusMode = "single-shot";
+      if (ponto) adv.pointsOfInterest = ponto;
+    }
+  }
+  if (Object.keys(adv).length) { try { await t.applyConstraints({ advanced: [adv] }); } catch (x) {} }
+  return lerCapacidades(t);
+}
+
 (() => {
   const ICE = [{"urls":"stun:stun.l.google.com:19302"}];
   const SESSAO_RE = /^[A-Za-z0-9_-]{16,40}$/, CHAVE_RE = /^[A-Za-z0-9_-]{43}$/;
@@ -95,7 +140,30 @@ p.dica{margin:0;color:#9aa6b6;font-size:14px}
     pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); ok(); } });
   });
 
-  let stream = null, pc = null, frente = false, wake = null;
+  let stream = null, pc = null, frente = false, wake = null, canal = null;
+  // Ajuste da câmera pelo app (foco, brilho, zoom, lanterna) por um canal de dados do WebRTC.
+  const trilha = () => stream && stream.getVideoTracks()[0];
+  const textoAjuste = (c) => {
+    const p = [];
+    if (c.zoom) p.push("zoom " + (c.atual.zoom || c.zoom.min).toFixed(1) + "×");
+    if (c.exposicao) p.push("brilho " + (c.atual.exposicao || 0).toFixed(1));
+    if (c.focos.length) p.push(c.atual.foco === "single-shot" ? "foco travado" : "foco automático");
+    if (c.lanterna && c.atual.lanterna) p.push("lanterna acesa");
+    return p.length ? "Ajuste: " + p.join(" · ") : "Este navegador não deixa ajustar foco/zoom: aproxime ou afaste o celular.";
+  };
+  const avisarAjuste = () => {
+    const t = trilha(); if (!t) return;
+    const c = lerCapacidades(t);
+    $("ajuste").textContent = textoAjuste(c);
+    if (canal && canal.readyState === "open") { try { canal.send(JSON.stringify({ t: "capacidades", c: c })); } catch (e) {} }
+  };
+  const ajustar = async (cmd) => { const t = trilha(); if (!t) return; await aplicarComando(t, cmd); avisarAjuste(); };
+  $("previa").addEventListener("click", (e) => {
+    const r = e.currentTarget.getBoundingClientRect(), v = e.currentTarget;
+    const vw = v.videoWidth || r.width, vh = v.videoHeight || r.height, k = Math.min(r.width / vw, r.height / vh);
+    const x = (e.clientX - r.left - (r.width - vw * k) / 2) / (vw * k), y = (e.clientY - r.top - (r.height - vh * k) / 2) / (vh * k);
+    if (x >= 0 && y >= 0 && x <= 1 && y <= 1) ajustar({ t: "ajustar", foco: "focar", ponto: { x: x, y: y } });
+  });
   const manterTela = async () => { try { wake = await navigator.wakeLock?.request("screen"); } catch (e) {} };
   document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && pc) manterTela(); });
 
@@ -118,6 +186,14 @@ p.dica{margin:0;color:#9aa6b6;font-size:14px}
     stream = s;
     s.getVideoTracks().forEach((t) => { try { t.contentHint = "detail"; } catch (e) {} });
     $("previa").srcObject = s;
+    // Começa no automático (foco, exposição e branco contínuos), quando o aparelho deixa.
+    const t = s.getVideoTracks()[0], c = t && t.getCapabilities ? t.getCapabilities() : {};
+    const auto = {};
+    if ((c.focusMode || []).indexOf("continuous") >= 0) auto.focusMode = "continuous";
+    if ((c.exposureMode || []).indexOf("continuous") >= 0) auto.exposureMode = "continuous";
+    if ((c.whiteBalanceMode || []).indexOf("continuous") >= 0) auto.whiteBalanceMode = "continuous";
+    if (Object.keys(auto).length) { try { await t.applyConstraints({ advanced: [auto] }); } catch (e) {} }
+    setTimeout(avisarAjuste, 300);
     return s;
   }
 
@@ -126,6 +202,13 @@ p.dica{margin:0;color:#9aa6b6;font-size:14px}
     pc = new RTCPeerConnection({ iceServers: ICE });
     const meu = pc;
     stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+    canal = pc.createDataChannel("ajuste");
+    canal.onopen = avisarAjuste;
+    canal.onmessage = async (e) => {
+      let m; try { m = JSON.parse(e.data); } catch (x) { return; }
+      if (m && m.t === "ajustar") await ajustar(m);
+      else if (m && m.t === "capacidades?") avisarAjuste();
+    };
     pc.onconnectionstatechange = () => {
       if (pc !== meu) return;
       const s = pc.connectionState;
@@ -183,6 +266,7 @@ p.dica{margin:0;color:#9aa6b6;font-size:14px}
       if (env) { await env.replaceTrack(novo); await qualidadeMaxima(); }
       // Outra câmera = outra lente: o app troca o nome (e a calibração usada).
       try { await publicar({ de: "cel", t: "troca", nome: nomeCamera() }); } catch (e) {}
+      avisarAjuste();
     } catch (e) { estado("Não foi possível trocar de câmera.", "erro"); }
   };
   $("encerrar").onclick = async () => {
