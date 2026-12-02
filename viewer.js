@@ -30,7 +30,8 @@ const scene = new THREE.Scene();
 scene.background = new THREE.Color(D.background);
 const pmrem = new THREE.PMREMGenerator(renderer);
 scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-scene.environmentIntensity = 0.9 * D.ambient;
+scene.environmentIntensity = 0.9 * (D.envShine ?? D.ambient);
+if (D.exposure != null && D.exposure !== 0.5) stage.style.filter = "brightness(" + Math.pow(2, (D.exposure - 0.5) * 2).toFixed(3) + ")";
 pmrem.dispose();
 
 const C = new THREE.Vector3().fromArray(D.center), R = Math.max(D.radius, 1);
@@ -72,7 +73,7 @@ const shader = {
   uniforms: THREE.UniformsUtils.clone(base.uniforms),
   vertexShader: base.vertexShader.replace("varying vec4 vUv;", "varying vec4 vUv;\nvarying vec2 vPlane;").replace("vUv = textureMatrix", "vPlane = position.xy;\n\t\t\tvUv = textureMatrix"),
   fragmentShader: `
-    uniform sampler2D tDiffuse; uniform vec3 edgeColor; uniform vec3 coreColor; uniform float radius; uniform float shine;
+    uniform sampler2D tDiffuse; uniform vec3 edgeColor; uniform vec3 coreColor; uniform float radius; uniform float shine; uniform float reach;
     varying vec4 vUv; varying vec2 vPlane;
     #include <logdepthbuf_pars_fragment>
     void main() {
@@ -80,7 +81,7 @@ const shader = {
       vec3 refl = texture2DProj( tDiffuse, vUv ).rgb;
       float d = length( vPlane ) / radius;
       vec3 ground = mix( coreColor, edgeColor, smoothstep( 0.1, 0.62, d ) );
-      float k = shine * ( 1.0 - smoothstep( 0.05, 0.5, d ) );
+      float k = shine * ( 1.0 - smoothstep( 0.05 + 0.5 * reach, 0.5 + 0.5 * reach, d ) );
       gl_FragColor = vec4( ground + refl * k, 1.0 );
       #include <tonemapping_fragment>
       #include <colorspace_fragment>
@@ -90,6 +91,7 @@ shader.uniforms.edgeColor = { value: edge };
 shader.uniforms.coreColor = { value: core };
 shader.uniforms.radius = { value: radius };
 shader.uniforms.shine = { value: D.shine };
+shader.uniforms.reach = { value: D.reach ?? 0 };
 const mirror = new Reflector(new THREE.CircleGeometry(radius, 96), { textureWidth: 1024, textureHeight: 1024, clipBias: 0.003, shader });
 mirror.rotation.x = -Math.PI / 2;
 mirror.material.toneMapped = false;
