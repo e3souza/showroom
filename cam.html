@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<meta name="theme-color" content="#0b0d12">
+<title>Câmera do celular · ProjectSolid3D</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:#0b0d12;color:#e9edf3;font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{min-height:100%;display:flex;flex-direction:column;gap:14px;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+h1{font-size:18px;margin:0}
+h1 small{display:block;font-size:13px;font-weight:400;color:#9aa6b6}
+#estado{margin:0;padding:12px 14px;border-radius:12px;background:#151a23;font-weight:600}
+#estado.ok{background:#0f3b22;color:#b9f5cf}
+#estado.erro{background:#3b1616;color:#ffc9c9}
+video{width:100%;flex:1;min-height:200px;max-height:60vh;object-fit:contain;background:#000;border-radius:12px}
+.botoes{display:flex;gap:10px;flex-wrap:wrap}
+button{flex:1;min-height:48px;border:0;border-radius:12px;background:#22406e;color:#fff;font:600 16px system-ui,sans-serif}
+button.sec{background:#1c2230}
+button[hidden]{display:none}
+p.dica{margin:0;color:#9aa6b6;font-size:14px}
+</style>
+</head>
+<body>
+<main>
+  <h1>ProjectSolid3D · Câmera do celular<small>Este celular vira a câmera do Showroom 3D Cam</small></h1>
+  <p id="estado" role="status">Preparando…</p>
+  <video id="previa" playsinline muted autoplay></video>
+  <div class="botoes">
+    <button id="comecar" hidden>Ligar a câmera</button>
+    <button id="trocar" class="sec" hidden>Trocar câmera</button>
+    <button id="encerrar" class="sec" hidden>Encerrar</button>
+  </div>
+  <p class="dica">Celular e computador no mesmo Wi-Fi. Deixe esta página aberta e a tela ligada. Para medir, prenda o celular num suporte e trave o foco.</p>
+</main>
+<script>
+(() => {
+  const ICE = [{"urls":"stun:stun.l.google.com:19302"}];
+  const SESSAO_RE = /^[A-Za-z0-9_-]{16,40}$/, CHAVE_RE = /^[A-Za-z0-9_-]{43}$/;
+  const $ = (id) => document.getElementById(id);
+  const estado = (t, cls) => { const e = $("estado"); e.textContent = t; e.className = cls || ""; };
+  const b64u = (b) => btoa(String.fromCharCode(...b)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const deB64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4)), (c) => c.charCodeAt(0));
+  const partes = decodeURIComponent(location.hash.slice(1)).split(".");
+  const id = partes[0] || "", chave = partes[1] || "";
+  let ntfy = "https://ntfy.sh";
+  try { if (partes[2]) ntfy = new TextDecoder().decode(deB64u(partes[2])); } catch (e) {}
+  if (!SESSAO_RE.test(id) || !CHAVE_RE.test(chave)) { estado("QR incompleto. Gere um QR novo no app (Showroom 3D Cam).", "erro"); return; }
+  if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection || !crypto.subtle || typeof CompressionStream === "undefined") {
+    estado("Este navegador não consegue mandar a câmera. Use o Chrome (Android) ou o Safari atualizado (iPhone).", "erro"); return;
+  }
+  const topico = "ps3dcam_" + id;
+  const k = crypto.subtle.importKey("raw", deB64u(chave), "AES-GCM", false, ["encrypt", "decrypt"]);
+  async function cifrar(m) {
+    const z = new Blob([new TextEncoder().encode(JSON.stringify(m))]).stream().pipeThrough(new CompressionStream("deflate-raw"));
+    const dados = new Uint8Array(await new Response(z).arrayBuffer());
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const c = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await k, dados));
+    const out = new Uint8Array(12 + c.length); out.set(iv); out.set(c, 12);
+    return b64u(out);
+  }
+  async function decifrar(t) {
+    try {
+      const b = deB64u(t.trim());
+      const p = await crypto.subtle.decrypt({ name: "AES-GCM", iv: b.slice(0, 12) }, await k, b.slice(12));
+      const z = new Blob([p]).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+      return JSON.parse(new TextDecoder().decode(await new Response(z).arrayBuffer()));
+    } catch (e) { return null; }
+  }
+  const publicar = async (m) => {
+    const r = await fetch(ntfy.replace(/\/$/, "") + "/" + topico, { method: "POST", body: await cifrar(m), headers: { "Content-Type": "text/plain" } });
+    if (!r.ok) throw new Error(r.status === 429 ? "limite" : "rede");
+  };
+  // Mesmo enxugamento do app (ponte.ts): sem caminhos TCP e, se ainda grande, sem IPv6 — para caber numa mensagem.
+  const enxugar = (sdp, semIpv6) => sdp.split(/\r?\n/).filter((l) => {
+    if (!l.startsWith("a=candidate:")) return true;
+    const c = l.split(" ");
+    if ((c[2] || "").toLowerCase() === "tcp") return false;
+    return !(semIpv6 && (c[4] || "").includes(":"));
+  }).join("\r\n");
+  const LIMITE = 4000;
+  // Identidade deste celular (fica só neste navegador): a calibração da lente no app é guardada por celular e por câmera.
+  let aparelho = "";
+  try { aparelho = localStorage.getItem("ps3d.aparelho") || ""; if (!aparelho) { aparelho = b64u(crypto.getRandomValues(new Uint8Array(6))); localStorage.setItem("ps3d.aparelho", aparelho); } } catch (e) { aparelho = b64u(crypto.getRandomValues(new Uint8Array(6))); }
+  let modelo = /iPhone/.test(navigator.userAgent) ? "iPhone" : /iPad/.test(navigator.userAgent) ? "iPad" : "";
+  try { navigator.userAgentData?.getHighEntropyValues(["model"]).then((v) => { if (v && v.model) modelo = v.model; }).catch(() => {}); } catch (e) {}
+  const nomeCamera = () => (modelo ? modelo + " · " : "") + "câmera " + (frente ? "frontal" : "traseira") + " · " + aparelho;
+  const esperarIce = (pc) => new Promise((ok) => {
+    if (pc.iceGatheringState === "complete") return ok();
+    const t = setTimeout(ok, 3000);
+    pc.addEventListener("icegatheringstatechange", () => { if (pc.iceGatheringState === "complete") { clearTimeout(t); ok(); } });
+  });
+
+  let stream = null, pc = null, frente = false, wake = null;
+  const manterTela = async () => { try { wake = await navigator.wakeLock?.request("screen"); } catch (e) {} };
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && pc) manterTela(); });
+
+  // Para medir, resolução vale mais que fluidez: o vídeo mantém o tamanho cheio e pode usar até 6 Mbit/s (rede local).
+  async function qualidadeMaxima() {
+    const env = pc && pc.getSenders().find((x) => x.track && x.track.kind === "video");
+    if (!env) return;
+    try {
+      const p = env.getParameters();
+      p.degradationPreference = "maintain-resolution";
+      if (!p.encodings || !p.encodings.length) p.encodings = [{}];
+      p.encodings[0].maxBitrate = 6000000;
+      p.encodings[0].scaleResolutionDownBy = 1;
+      await env.setParameters(p);
+    } catch (e) {}
+  }
+  async function abrirCamera() {
+    const s = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: frente ? "user" : "environment" }, width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 30 } } });
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = s;
+    s.getVideoTracks().forEach((t) => { try { t.contentHint = "detail"; } catch (e) {} });
+    $("previa").srcObject = s;
+    return s;
+  }
+
+  async function conectar() {
+    pc?.close();
+    pc = new RTCPeerConnection({ iceServers: ICE });
+    const meu = pc;
+    stream.getTracks().forEach((t) => pc.addTrack(t, stream));
+    pc.onconnectionstatechange = () => {
+      if (pc !== meu) return;
+      const s = pc.connectionState;
+      if (s === "connected") { estado("Conectado ao ProjectSolid3D. A imagem já está no computador.", "ok"); manterTela(); qualidadeMaxima(); }
+      else if (s === "failed") { estado("Não conectou. Confira se o celular e o computador estão no mesmo Wi-Fi e toque em Ligar a câmera.", "erro"); $("comecar").hidden = false; }
+      else if (s === "disconnected") estado("Conexão caiu, tentando voltar…");
+    };
+    await qualidadeMaxima();
+    await pc.setLocalDescription(await pc.createOffer());
+    await esperarIce(pc);
+    estado("Procurando o computador…");
+    const sdp = pc.localDescription.sdp;
+    let m = { de: "cel", t: "oferta", sdp: enxugar(sdp, false), nome: nomeCamera() };
+    if ((await cifrar(m)).length > LIMITE) m = { ...m, sdp: enxugar(sdp, true) };
+    await publicar(m);
+  }
+
+  // Resposta do computador.
+  // Cada mensagem uma vez só: na reconexão o serviço repete os últimos 10 minutos.
+  const vistas = new Set();
+  const es = new EventSource(ntfy.replace(/\/$/, "") + "/" + topico + "/sse?since=10m");
+  es.onmessage = async (e) => {
+    let d; try { d = JSON.parse(e.data); } catch (x) { return; }
+    if (d.event !== "message" || !d.message) return;
+    if (vistas.has(d.id || d.message) || vistas.has(d.message)) return;
+    vistas.add(d.id || d.message); vistas.add(d.message);
+    const m = await decifrar(d.message);
+    if (!m || m.de !== "pc" || !pc) return;
+    if (m.t === "resposta" && pc.signalingState === "have-local-offer") { try { await pc.setRemoteDescription({ type: "answer", sdp: m.sdp }); estado("Ligando o vídeo…"); } catch (x) {} }
+    if (m.t === "tchau") { estado("O app encerrou a câmera. Para usar de novo, escaneie um QR novo.", ""); pc.close(); stream?.getTracks().forEach((t) => t.stop()); }
+  };
+
+  async function comecar() {
+    $("comecar").hidden = true;
+    try {
+      estado("Pedindo a câmera…");
+      await abrirCamera();
+      $("trocar").hidden = false; $("encerrar").hidden = false;
+      await conectar();
+    } catch (e) {
+      const n = String(e && (e.name || e.message) || e);
+      estado(/NotAllowed|Permission/i.test(n) ? "A câmera foi bloqueada. Libere a câmera para este site (ícone na barra de endereço) e toque em Ligar a câmera."
+        : /limite/.test(n) ? "O serviço de conexão pediu uma pausa. Espere 1 minuto e toque em Ligar a câmera."
+        : "Não foi possível começar (" + n + "). Toque em Ligar a câmera.", "erro");
+      $("comecar").hidden = false;
+    }
+  }
+  $("comecar").onclick = comecar;
+  $("trocar").onclick = async () => {
+    frente = !frente;
+    try {
+      const s = await abrirCamera();
+      const novo = s.getVideoTracks()[0];
+      const env = pc && pc.getSenders().find((x) => x.track && x.track.kind === "video");
+      if (env) { await env.replaceTrack(novo); await qualidadeMaxima(); }
+      // Outra câmera = outra lente: o app troca o nome (e a calibração usada).
+      try { await publicar({ de: "cel", t: "troca", nome: nomeCamera() }); } catch (e) {}
+    } catch (e) { estado("Não foi possível trocar de câmera.", "erro"); }
+  };
+  $("encerrar").onclick = async () => {
+    try { await publicar({ de: "cel", t: "tchau" }); } catch (e) {}
+    pc?.close(); pc = null; stream?.getTracks().forEach((t) => t.stop());
+    wake?.release?.();
+    estado("Câmera encerrada. Pode fechar esta página.");
+    $("trocar").hidden = true; $("encerrar").hidden = true; $("comecar").hidden = false;
+  };
+  comecar();
+})();
+</script>
+</body>
+</html>
