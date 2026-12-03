@@ -19,6 +19,16 @@ h1 small{display:block;font-size:13px;font-weight:400;color:#9aa6b6}
 #estado.erro{background:#3b1616;color:#ffc9c9}
 video{width:100%;flex:1;min-height:200px;max-height:60vh;object-fit:contain;background:#000;border-radius:12px;touch-action:manipulation}
 #ajuste{margin:0;color:#9aa6b6;font-size:13px;min-height:1em}
+#precisao{background:#1f7a46;font-size:18px;min-height:56px}
+#guia{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:rgba(5,8,12,.72);text-align:center;padding:24px;z-index:5}
+#guia[hidden]{display:none}
+#guia b{font-size:26px}
+#guia .seta{font-size:44px;animation:desliza 1.6s ease-in-out infinite alternate}
+@keyframes desliza{from{transform:translateX(-60px)}to{transform:translateX(60px)}}
+#guia .barra{width:80%;height:10px;border-radius:6px;background:#263043;overflow:hidden}
+#guia .barra i{display:block;height:100%;width:0;background:#35e06b;transition:width .15s}
+#resultado{margin:0;padding:12px 14px;border-radius:12px;background:#10291c;color:#c9f7da;font:600 17px/1.5 ui-monospace,Menlo,monospace;white-space:pre-line}
+#resultado[hidden]{display:none}
 .botoes{display:flex;gap:10px;flex-wrap:wrap}
 button{flex:1;min-height:48px;border:0;border-radius:12px;background:#22406e;color:#fff;font:600 16px system-ui,sans-serif}
 button.sec{background:#1c2230}
@@ -32,12 +42,15 @@ p.dica{margin:0;color:#9aa6b6;font-size:14px}
   <p id="estado" role="status">Preparando…</p>
   <video id="previa" playsinline muted autoplay></video>
   <p id="ajuste" aria-live="polite"></p>
+  <button id="precisao" hidden>Medir com precisão (segure o celular)</button>
+  <p id="resultado" hidden aria-live="polite"></p>
+  <div id="guia" hidden><b id="guiaTxt">Segure firme</b><span class="seta" id="guiaSeta" hidden>⇆</span><span id="guiaSub"></span><div class="barra"><i id="guiaBarra"></i></div></div>
   <div class="botoes">
     <button id="comecar" hidden>Ligar a câmera</button>
     <button id="trocar" class="sec" hidden>Trocar câmera</button>
     <button id="encerrar" class="sec" hidden>Encerrar</button>
   </div>
-  <p class="dica">Celular e computador no mesmo Wi-Fi. Deixe esta página aberta e a tela ligada. Toque na imagem para focar naquele ponto. O app ajusta foco, brilho e zoom sozinho quando este celular deixa.</p>
+  <p class="dica">Celular e computador no mesmo Wi-Fi. Deixe esta página aberta e a tela ligada. Toque na imagem para focar naquele ponto. "Medir com precisão": o celular captura uma rajada nos instantes em que a mão está quieta e o computador junta tudo numa medida só.</p>
 </main>
 <script>
 
@@ -158,6 +171,96 @@ async function aplicarComando(t, cmd) {
     if (canal && canal.readyState === "open") { try { canal.send(JSON.stringify({ t: "capacidades", c: c })); } catch (e) {} }
   };
   const ajustar = async (cmd) => { const t = trilha(); if (!t) return; await aplicarComando(t, cmd); avisarAjuste(); };
+  // ---- Medição por rajada: o giroscópio diz quando a mão está quieta; os quadros vão crus (sem a compressão do vídeo).
+  let giro = null, giroOuvindo = false, rajadaAtiva = false;
+  const ouvirGiro = () => {
+    if (giroOuvindo) return;
+    giroOuvindo = true;
+    window.addEventListener("devicemotion", (e) => { const r = e.rotationRate; if (r && (r.alpha != null || r.beta != null)) giro = Math.hypot(r.alpha || 0, r.beta || 0, r.gamma || 0); }, { passive: true });
+  };
+  // iPhone: o sensor de movimento só libera com um toque na tela (por isso o botão fica no celular).
+  const pedirGiro = async () => {
+    try {
+      if (typeof DeviceMotionEvent !== "undefined" && typeof DeviceMotionEvent.requestPermission === "function") {
+        if ((await DeviceMotionEvent.requestPermission()) === "granted") ouvirGiro();
+      } else ouvirGiro();
+    } catch (e) {}
+  };
+  const guia = (txt, sub, deslizar, fracao) => {
+    $("guia").hidden = txt == null;
+    if (txt == null) return;
+    $("guiaTxt").textContent = txt; $("guiaSub").textContent = sub || ""; $("guiaSeta").hidden = !deslizar;
+    $("guiaBarra").style.width = Math.round((fracao || 0) * 100) + "%";
+  };
+  const proximoQuadro = (v) => new Promise((ok) => { if (v.requestVideoFrameCallback) v.requestVideoFrameCallback(() => ok()); else requestAnimationFrame(() => ok()); });
+  const nitidezMini = (d, w, h) => {
+    let s = 0, n = 0;
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++) {
+      const i = (y * w + x) * 4, c = (k) => Math.max(d[k], d[k + 1], d[k + 2]);
+      const l = 4 * c(i) - c(i - 4) - c(i + 4) - c(i - w * 4) - c(i + w * 4); s += l * l; n++;
+    }
+    return n ? s / n : 0;
+  };
+  const enviarBinario = async (blob) => {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    for (let o = 0; o < buf.length; o += 16384) {
+      while (canal.bufferedAmount > 1048576) await new Promise((ok) => setTimeout(ok, 15));
+      canal.send(buf.slice(o, o + 16384));
+    }
+    return buf.length;
+  };
+  async function rajada(cfg) {
+    if (rajadaAtiva || !canal || canal.readyState !== "open") return;
+    rajadaAtiva = true;
+    $("resultado").hidden = true;
+    $("guia").onclick = null; // o toque para fechar (da rajada anterior) não vale durante a captura
+    try {
+      const v = $("previa"), vw = v.videoWidth, vh = v.videoHeight;
+      if (!vw || !vh) throw new Error("sem vídeo");
+      const n = Math.max(4, Math.min(40, cfg.n || 14)), dur = Math.max(1500, Math.min(40000, cfg.ms || 3000)), fatia = dur / n;
+      const deslizar = !!cfg.deslizar;
+      // Fotogrametria: uma volta em torno da peça (de cima e mais de lado), com a folha sempre à vista.
+      const titulo = cfg.orbita ? "Ande devagar em volta da peça" : deslizar ? "Deslize devagar" : "Segure firme";
+      const tela = document.createElement("canvas"); tela.width = vw; tela.height = vh;
+      const tctx = tela.getContext("2d");
+      const mw = 160, mh = Math.max(2, Math.round((160 * vh) / vw));
+      const mini = document.createElement("canvas"); mini.width = mw; mini.height = mh;
+      const mctx = mini.getContext("2d", { willReadFrequently: true });
+      canal.send(JSON.stringify({ t: "rajada-inicio", n: n, w: vw, h: vh, giro: giroOuvindo }));
+      for (let k = 3; k > 0; k--) { guia(titulo, cfg.orbita ? "uma volta inteira, com os marcadores à vista · começa em " + k + "…" : "começa em " + k + "…", deslizar, 0); await new Promise((ok) => setTimeout(ok, 450)); }
+      for (let i = 0; i < n; i++) {
+        const fim = performance.now() + fatia;
+        let melhor = -1, giroMelhor = null;
+        while (performance.now() < fim) {
+          await proximoQuadro(v);
+          mctx.drawImage(v, 0, 0, mw, mh);
+          const nit = nitidezMini(mctx.getImageData(0, 0, mw, mh).data, mw, mh);
+          const nota = nit / (1 + (giro == null ? 0 : giro / 4)); // mão girando borra: vale menos
+          if (nota > melhor) { melhor = nota; giroMelhor = giro; tctx.drawImage(v, 0, 0, vw, vh); }
+        }
+        const blob = await new Promise((ok) => tela.toBlob(ok, "image/jpeg", 0.93));
+        if (!blob) continue;
+        canal.send(JSON.stringify({ t: "quadro", i: i, n: n, w: vw, h: vh, giro: giroMelhor, bytes: blob.size }));
+        await enviarBinario(blob);
+        guia(titulo, (i + 1) + " de " + n + (cfg.orbita ? " fotos" : " quadros") + (giroMelhor != null ? " · mão " + (giroMelhor < 3 ? "quieta" : "mexendo") : ""), deslizar, (i + 1) / n);
+      }
+      canal.send(JSON.stringify({ t: "rajada-fim", n: n }));
+      guia("Calculando no computador…", "toque para fechar", false, 1);
+      $("guia").onclick = () => guia(null); // nunca prende a tela do celular
+    } catch (e) {
+      try { canal.send(JSON.stringify({ t: "rajada-erro", motivo: String(e && e.message || e) })); } catch (x) {}
+      guia(null);
+    } finally { rajadaAtiva = false; }
+  }
+  $("precisao").onclick = async () => { await pedirGiro(); try { canal.send(JSON.stringify({ t: "pedir-rajada" })); } catch (e) {} };
+  const mostrarResultado = (m) => {
+    guia(null);
+    const r = $("resultado");
+    r.textContent = (m.linhas || []).join("\n");
+    r.style.background = m.erro ? "#3b1616" : "#10291c"; r.style.color = m.erro ? "#ffc9c9" : "#c9f7da";
+    r.hidden = false;
+    if (navigator.vibrate) try { navigator.vibrate(m.erro ? [80, 60, 80] : 120); } catch (e) {}
+  };
   $("previa").addEventListener("click", (e) => {
     const r = e.currentTarget.getBoundingClientRect(), v = e.currentTarget;
     const vw = v.videoWidth || r.width, vh = v.videoHeight || r.height, k = Math.min(r.width / vw, r.height / vh);
@@ -203,11 +306,16 @@ async function aplicarComando(t, cmd) {
     const meu = pc;
     stream.getTracks().forEach((t) => pc.addTrack(t, stream));
     canal = pc.createDataChannel("ajuste");
-    canal.onopen = avisarAjuste;
+    canal.binaryType = "arraybuffer";
+    canal.onopen = () => { avisarAjuste(); $("precisao").hidden = false; };
+    canal.onclose = () => { $("precisao").hidden = true; };
     canal.onmessage = async (e) => {
       let m; try { m = JSON.parse(e.data); } catch (x) { return; }
       if (m && m.t === "ajustar") await ajustar(m);
       else if (m && m.t === "capacidades?") avisarAjuste();
+      else if (m && m.t === "rajada") { if (giroOuvindo || typeof DeviceMotionEvent === "undefined" || typeof DeviceMotionEvent.requestPermission !== "function") { ouvirGiro(); rajada(m); } else { guia("Toque para capturar", "o computador pediu uma medição de precisão", false, 0); $("guia").onclick = async () => { $("guia").onclick = null; await pedirGiro(); rajada(m); }; } }
+      else if (m && m.t === "progresso") guia(m.texto, m.sub || "", false, 1);
+      else if (m && m.t === "resultado") mostrarResultado(m);
     };
     pc.onconnectionstatechange = () => {
       if (pc !== meu) return;
